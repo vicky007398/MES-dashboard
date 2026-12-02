@@ -25,6 +25,7 @@ DB = (
 )
 COLUMNS = ["Serial No", "Time", "Stage", "Shift", "Grade", "Defect Position", "Defect Reason"]
 FINAL_STAGE = "Final inspection"
+DASHBOARD_FINAL_STAGES = {"finalinspection", "fqc", "finalel"}
 FINAL_SOURCE = ["Module ID", "Operating Time", None, "Shift", "Grade", "Defect Location", "Defect Name"]
 SOURCE = ["LotSN", "Operating Time", "Operation", "Shift", "Judgment Result", "Defect Position", "Defect Reason"]
 
@@ -1042,6 +1043,16 @@ def clean_time(value):
             return datetime.fromisoformat(text).isoformat(sep=" ", timespec="seconds")
         except ValueError:
             pass
+    day_first = re.fullmatch(
+        r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?",
+        text,
+    )
+    if day_first:
+        day, month, year, hour, minute, second = (int(part or 0) for part in day_first.groups())
+        try:
+            return datetime(year, month, day, hour, minute, second).isoformat(sep=" ", timespec="seconds")
+        except ValueError:
+            pass
     return ""
 
 
@@ -1165,6 +1176,18 @@ def load_history(database_version):
 GRADES = ("G1", "GP", "G2", "G3", "G4")
 PARETO_GRADES = GRADES[1:]
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def dashboard_inspections(history):
+    stages = history["Stage"].str.casefold().str.replace(r"[^a-z0-9]", "", regex=True)
+    final = stages.isin(DASHBOARD_FINAL_STAGES)
+    if not final.any():
+        return history
+    candidates = history.loc[final]
+    # Prefer the Final Defect export when both export types contain the same inspection.
+    canonical = candidates["Stage"].eq(FINAL_STAGE)
+    identities = pd.MultiIndex.from_frame(candidates[["Serial No", "Time", "Grade"]])
+    return candidates.loc[canonical | ~identities.isin(identities[canonical])]
 
 
 def dashboard_periods():
@@ -1375,14 +1398,10 @@ def pareto_hover_rows(records, counts):
     return [
         {
             "Defect": defect,
-            "No of defects": f"{count:,}",
+            "Defect Qty": f"{count:,}",
             **dict(sorted(by_defect[defect].items(), key=lambda item: (-item[1], item[0]))),
-            "Share of period": f"{share:.2%}",
-            "Cumulative share": f"{cumulative:.1%}",
         }
-        for defect, count, share, cumulative in counts[
-            ["Defect", "Count", "Share of period", "Cumulative share"]
-        ].itertuples(index=False, name=None)
+        for defect, count in counts[["Defect", "Count"]].itertuples(index=False, name=None)
     ]
 
 
@@ -1898,7 +1917,11 @@ def main():
                         except Exception as error:
                             st.error(f"{file.name} · {error}")
                             continue
-                        st.success(f"{file.name} · {added:,} added · {len(rows)-added:,} duplicates · {skipped:,} incomplete")
+                        dates = [row[1][:10] for row in rows]
+                        st.success(
+                            f"{file.name} · {added:,} added · {len(rows)-added:,} duplicates · "
+                            f"{skipped:,} incomplete · {min(dates)} to {max(dates)}"
+                        )
 
 
     with navigation, st.container(key="page_arrow"):
@@ -1919,10 +1942,8 @@ def main():
     if history.empty:
         st.info("Use Upload Excel to import your first MES export." if is_admin else "No inspection data is available yet.")
 
-    final = history["Stage"].eq(FINAL_STAGE)
-    if final.any():
-        history = history.loc[final].copy()
-    history["Date"] = history["Time"].str[:10]
+    history = dashboard_inspections(history)
+    history = history.assign(Date=history["Time"].str[:10])
     periods = dashboard_periods()
     with st.container(key="grade_summary"):
         st.table(grade_summary(history, periods))
