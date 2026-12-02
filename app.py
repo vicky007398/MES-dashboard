@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from hashlib import pbkdf2_hmac, sha256
@@ -1085,7 +1085,7 @@ def read_export(file):
                 grade = grade.upper()
                 gp_reason = reason if grade == "GP" else ""
                 if grade == "GP":
-                    position = reason = ""
+                    reason = ""
                 rows.append((serial.upper(), time, stage, shift, grade, position, reason, gp_reason, lami_location))
                 if stage == FINAL_STAGE:
                     for status_stage, value in zip(status_columns.values(), values[8:]):
@@ -1098,11 +1098,16 @@ def read_export(file):
 
 
 def save_rows(rows):
-    values = [
-        (sha256(json.dumps(row[:-2], ensure_ascii=False).encode()).hexdigest(), *row[:-2])
-        for row in rows
-    ]
-    gp_reasons = [(record[0], row[-2]) for record, row in zip(values, rows) if row[-2]]
+    values = []
+    gp_positions = []
+    for serial, time, stage, shift, grade, position, reason, gp_reason, _ in rows:
+        # Keep the historical GP key so a reimport can fill in its missing location.
+        core = (serial, time, stage, shift, grade, "" if grade == "GP" else position, reason)
+        key = sha256(json.dumps(core, ensure_ascii=False).encode()).hexdigest()
+        values.append((key, *core))
+        if grade == "GP" and position and gp_reason:
+            gp_positions.append((position, key, position))
+    gp_reasons = [(record[0], row[-2], bool(row[5])) for record, row in zip(values, rows) if row[-2]]
     laminators = [(record[0], row[-1]) for record, row in zip(values, rows) if row[-1]]
     with closing(sqlite3.connect(DB, timeout=15)) as db, db:
         db.executemany("""
@@ -1111,10 +1116,15 @@ def save_rows(rows):
             ON CONFLICT(record_key) DO NOTHING
         """, values)
         added = db.total_changes
+        db.executemany(
+            "UPDATE inspections SET position = ? WHERE record_key = ? AND position <> ?",
+            gp_positions,
+        )
         db.executemany("""
             INSERT INTO gp_defect_reasons (record_key, reason) VALUES (?, ?)
             ON CONFLICT(record_key) DO UPDATE SET reason = excluded.reason
             WHERE gp_defect_reasons.reason <> excluded.reason
+              AND (? OR (SELECT position FROM inspections WHERE record_key = excluded.record_key) = '')
         """, gp_reasons)
         db.executemany("""
             INSERT INTO inspection_laminators (record_key, location) VALUES (?, ?)
@@ -1185,10 +1195,14 @@ def grade_summary(history, periods):
     return pd.DataFrame(summary, index=pd.Index((*GRADES, "Total"), name="Grade"))
 
 
+def defect_names(value):
+    return sorted({reason.strip() for reason in value.split(";") if reason.strip()})
+
+
 def defect_pareto(records, period_total):
     counts = (
         records["Pareto Reason"]
-        .map(lambda value: sorted({reason.strip() for reason in value.split(";") if reason.strip()}))
+        .map(defect_names)
         .explode().dropna().value_counts().rename_axis("Defect").reset_index(name="Count")
         .sort_values(["Count", "Defect"], ascending=[False, True])
     )
@@ -1350,7 +1364,29 @@ def show_module_heatmap(records, defect, selection_context=None):
             show_cell_details(location, defect, modules)
 
 
-def show_pareto(counts, start, end, grade):
+def pareto_hover_rows(records, counts):
+    by_defect = defaultdict(Counter)
+    for reasons, code in records[["Pareto Reason", "Laminator Location"]].itertuples(index=False, name=None):
+        laminator, side = decode_laminator(code)
+        label = "Laminator unavailable" if side == "—" else f"{laminator.replace('Lam', 'Lam ', 1)} {side}"
+        for defect in defect_names(reasons):
+            by_defect[defect][label] += 1
+
+    return [
+        {
+            "Defect": defect,
+            "No of defects": f"{count:,}",
+            **dict(sorted(by_defect[defect].items(), key=lambda item: (-item[1], item[0]))),
+            "Share of period": f"{share:.2%}",
+            "Cumulative share": f"{cumulative:.1%}",
+        }
+        for defect, count, share, cumulative in counts[
+            ["Defect", "Count", "Share of period", "Cumulative share"]
+        ].itertuples(index=False, name=None)
+    ]
+
+
+def show_pareto(records, counts, start, end, grade):
     night = st.session_state.get("night_mode", False)
     period_share_color = "#4ea5ff" if night else PERIOD_SHARE_COLOR
     cumulative_color = "#f4c44e" if night else CUMULATIVE_COLOR
@@ -1394,15 +1430,13 @@ def show_pareto(counts, start, end, grade):
     labels = json.dumps(label_lines)
     maximum = float(counts["Count"].max())
     counts = counts.assign(Rank=range(len(counts)), BarBase=-maximum * .29)
+    hover_rows = json.dumps(pareto_hover_rows(records, counts))
     base = alt.Chart(counts).encode(
         x=alt.X("Rank:O", sort="ascending", title=None, scale=alt.Scale(paddingInner=.50),
                 axis=alt.Axis(labelExpr=f"{labels}[datum.value]", labelAngle=0,
                               labelLimit=0, labelOverlap=False, labelFontSize=label_size,
                               labelLineHeight=label_size + 2, labelPadding=6, ticks=False)),
-        tooltip=[
-            "Defect:N", "Count:Q", alt.Tooltip("Share of period:Q", format=".2%"),
-            alt.Tooltip("Cumulative share:Q", format=".1%"),
-        ],
+        tooltip=alt.value(alt.ExprRef(expr=f"({hover_rows})[datum.Rank]")),
     )
     # Reserve an equal base inside each bar so even small counts can hold a label.
     count_scale = alt.Scale(domain=[-maximum * .29, maximum * (1.65 if max(map(len, label_lines)) > 6 else 1.38)], nice=False)
@@ -1472,7 +1506,7 @@ def show_pareto(counts, start, end, grade):
 
 
 def show_defect_analysis(records, counts, start, end, grade):
-    defect = show_pareto(counts, start, end, grade)
+    defect = show_pareto(records, counts, start, end, grade)
     show_module_heatmap(records, defect, f"{grade}_{start}_{end}")
 
 
