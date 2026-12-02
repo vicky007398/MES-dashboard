@@ -1153,6 +1153,7 @@ def load_history(database_version):
 
 
 GRADES = ("G1", "GP", "G2", "G3", "G4")
+PARETO_GRADES = GRADES[1:]
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -1749,7 +1750,7 @@ def show_defect_controls(history, periods, database_version):
                     on_click=st.session_state.__setitem__, args=("selected_period", index),
                 )
         with grade_buttons, st.container(key="grade_buttons"):
-            for column, choice in zip(st.columns(len(GRADES[2:])), GRADES[2:]):
+            for column, choice in zip(st.columns(len(PARETO_GRADES)), PARETO_GRADES):
                 column.button(
                     choice, key=f"grade_choice_{choice}",
                     type="primary" if choice == grade else "secondary",
